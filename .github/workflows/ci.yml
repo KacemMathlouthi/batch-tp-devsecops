@@ -13,10 +13,38 @@ env:
   IMAGE: ghcr.io/kacemmathlouthi/batch-tp-devsecops
 
 jobs:
+  # ── 0. Secret scan: Gitleaks on the whole Git history (TP4) ─────────
+  secret-scan:
+    name: secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0          # every commit, not only the last one
+
+      - name: install gitleaks 8.30.1 (checksum verified)
+        run: |
+          curl -sSLo gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tgz" | sha256sum -c
+          tar -xzf gitleaks.tgz gitleaks && rm gitleaks.tgz
+
+      - name: scan history (fails on any leak not in .gitleaksignore)
+        run: |
+          mkdir -p reports
+          ./gitleaks git . --redact --verbose --no-banner \
+            --report-format json --report-path reports/gitleaks.json
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: gitleaks-report
+          path: reports/
+
   # ── 1. Build and unit tests ─────────────────────────────────────────
   test:
     name: build and test
     runs-on: ubuntu-latest
+    needs: secret-scan
     defaults:
       run:
         working-directory: app
@@ -163,7 +191,7 @@ jobs:
   publish:
     name: publish image
     runs-on: ubuntu-latest
-    needs: [test, sast, sca, dast, image-scan]
+    needs: [secret-scan, test, sast, sca, dast, image-scan]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
