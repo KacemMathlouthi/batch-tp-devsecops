@@ -31,7 +31,8 @@ jobs:
       - name: scan history (fails on any leak not in .gitleaksignore)
         run: |
           mkdir -p reports
-          ./gitleaks git . --redact --verbose --no-banner \
+          # every commit reachable from the code being built (not other branches)
+          ./gitleaks git . --log-opts="--full-history HEAD" --redact --verbose --no-banner \
             --report-format json --report-path reports/gitleaks.json
 
       - uses: actions/upload-artifact@v7
