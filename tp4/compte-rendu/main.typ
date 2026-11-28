@@ -204,3 +204,169 @@ secret-scan:
 #success-box([
   Trois barrières successives : le hook sur le poste, la push protection de GitHub pour les formats connus, et Gitleaks en CI sur tout l'historique, qui bloque le reste du pipeline.
 ])
+
+// ═══════════════════════════════════════════
+//  ÉTAPE 2, IAC
+// ═══════════════════════════════════════════
+= Étape 2 : sécurisation de l'infrastructure as code
+
+== Les manifestes de départ
+
+```yaml
+# deploy/deployment.yaml (état initial, extrait)
+containers:
+  - name: notes
+    image: ghcr.io/kacemmathlouthi/batch-tp-devsecops:latest
+    securityContext:
+      runAsUser: 0
+      privileged: true
+```
+
+- Aucune limite de ressources, aucune sonde, aucune #cmd[NetworkPolicy] dans le namespace.
+
+== Analyse : Trivy et Checkov
+
+- #cmd[trivy config] classe ses contrôles par sévérité : 19 échecs, dont 3 #emph[High] (#cmd[privileged], système de fichiers modifiable, contexte de sécurité par défaut qui autorise #cmd[root]).
+
+#shot("09-trivy-config-before.png",
+  [#cmd[trivy config --severity HIGH,CRITICAL] : 3 échecs #emph[High] sur #cmd[deployment.yaml]],
+)
+
+- Checkov n'a pas de sévérité dans sa version libre, mais couvre plus de règles : 20 échecs.
+
+#shot("10-checkov-before.png",
+  [Checkov : 20 contrôles en échec (début de la liste)],
+)
+
+- Les deux outils se complètent : Checkov relève l'absence de #cmd[NetworkPolicy], d'empreinte d'image (digest) et de sondes, que Trivy ne vérifie pas.
+
+== Corrections
+
+#htable(
+  columns: (1fr, auto, auto),
+  header: ([Problème], [Trivy], [Checkov]),
+  [Conteneur privilégié → #cmd[privileged: false]], [KSV-0017 #sev("High")], [CKV_K8S_16],
+  [Exécution en #cmd[root] → #cmd[runAsNonRoot], UID/GID 65532], [KSV-0118 #sev("High")], [CKV_K8S_23, \_40],
+  [Racine modifiable → #cmd[readOnlyRootFilesystem: true]], [KSV-0014 #sev("High")], [CKV_K8S_22],
+  [Escalade de privilèges → #cmd[allowPrivilegeEscalation: false]], [KSV-0001 #sev("Medium")], [CKV_K8S_20],
+  [Capabilities Linux → #cmd[drop: ["ALL"]]], [KSV-0003, \_0106], [CKV_K8S_28, \_37],
+  [Pas de profil seccomp → #cmd[RuntimeDefault]], [KSV-0030, \_0104], [CKV_K8S_31],
+  [Tag mutable #cmd[:latest] → digest #cmd[sha256]], [KSV-0013 #sev("Medium")], [CKV_K8S_14, \_43],
+  [Ni requêtes ni limites CPU/mémoire], [KSV-0011, \_0015, \_0016, \_0018], [CKV_K8S_10 à \_13],
+  [Jeton de service monté inutilement → #cmd[automountServiceAccountToken: false]], [], [CKV_K8S_38],
+  [Pas de sondes → #cmd[readinessProbe], #cmd[livenessProbe] sur #cmd[/healthz]], [], [CKV_K8S_8, \_9],
+  [Aucun cloisonnement réseau → deux #cmd[NetworkPolicy]], [], [CKV2_K8S_6],
+)
+
+```yaml
+# deploy/deployment.yaml (extrait)
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: notes
+      image: ghcr.io/kacemmathlouthi/batch-tp-devsecops@sha256:4172f658...2aec9
+      securityContext:
+        privileged: false
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        capabilities: { drop: ["ALL"] }
+      volumeMounts:
+        - { name: data, mountPath: /app/data }   # seul chemin inscriptible : la base SQLite
+      resources:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { cpu: 500m, memory: 256Mi }
+```
+
+- Un digest désigne un contenu précis : si quelqu'un repousse une autre image sous le même tag, le digest ne change pas de cible.
+- Un seul contrôle est ignoré, avec justification dans une annotation : CKV_K8S_35 (secrets passés en variables d'environnement). L'application lit ses secrets dans l'environnement depuis le TP1, et la lecture de #cmd[/proc/\*/environ] est surveillée par la règle Falco du TP3.
+
+== Cloisonnement réseau
+
+```yaml
+# deploy/networkpolicy.yaml
+kind: NetworkPolicy
+metadata: { name: default-deny-all, namespace: notes-prod }
+spec:
+  podSelector: {}                 # tous les pods du namespace
+  policyTypes: [Ingress, Egress]  # aucune règle : rien n'entre, rien ne sort
+---
+kind: NetworkPolicy
+metadata: { name: notes-allow-http, namespace: notes-prod }
+spec:
+  podSelector: { matchLabels: { app: notes } }
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ port: 8000, protocol: TCP }]
+```
+
+- L'application ne contacte aucun service externe : aucun flux sortant n'est autorisé, pas même le DNS.
+- Test sur le cluster Kind (dont le CNI applique les #cmd[NetworkPolicy]), avec un pod #cmd[curl] dans le namespace #cmd[default] et un autre dans #cmd[notes-prod] :
+
+#shot("11-netpol.png",
+  [Entrée sur le port 8000 acceptée ; sortie refusée, par nom (DNS bloqué) comme par adresse IP],
+)
+
+== Résultat
+
+#shot("12-iac-after.png",
+  [Manifestes durcis : 0 mauvaise configuration #emph[High]/#emph[Critical] pour Trivy, 0 échec pour Checkov (code de sortie 0)],
+)
+
+- Reste un constat #emph[Medium] de Trivy (KSV-0125) : #cmd[ghcr.io] ne fait pas partie de sa liste de registres de confiance par défaut. La confiance ne repose pas ici sur le registre mais sur la signature de l'image, vérifiée par Kyverno (étape 4).
+
+== Étape bloquante en CI
+
+- Nouveau job #cmd[iac], juste après le scan de secrets.
+- Les jobs qui construisent une image (#cmd[build and test], #cmd[image scan], puis #cmd[dast] qui dépend de #cmd[build and test]) en dépendent : un manifeste non conforme arrête le pipeline avant toute construction.
+
+```yaml
+iac:
+  name: iac scan (trivy + checkov)
+  needs: secret-scan
+  steps:
+    - name: trivy config (fails on High or Critical)
+      run: |
+        docker run --rm -v "$PWD/deploy":/src aquasec/trivy:0.76.2 \
+          config --exit-code 1 --severity HIGH,CRITICAL /src
+    - name: checkov (fails on any failed check; skips are annotated in the manifests)
+      run: |
+        docker run --rm -v "$PWD":/repo -w /repo bridgecrew/checkov:3.4.11 \
+          -d deploy --compact --quiet -o cli -o json --output-file-path console,reports/checkov.json
+test:
+  needs: [secret-scan, iac]
+image-scan:
+  needs: [secret-scan, iac]
+```
+
+#info-box([Le scan de secrets ne doit lire que l'historique construit], [
+  Par défaut, #cmd[gitleaks git] parcourt #emph[toutes] les branches. Après le test T1, la branche de test (avec sa fausse clé) faisait échouer le pipeline de #cmd[main]. Le scan est désormais limité à l'historique du commit construit (#cmd[--log-opts="--full-history HEAD"]) : chaque branche est analysée dans sa propre pull request.
+])
+
+// ═══════════════════════════════════════════
+//  T2
+// ═══════════════════════════════════════════
+= T2 : conteneur privilégié dans le manifeste
+
+- Sur une branche, le déploiement passe en #cmd[privileged: true] ; la pull request #4 lance le pipeline.
+
+#shot("13-t2-diff.png",
+  [La seule modification de la branche #cmd[test/t2-privileged]],
+)
+
+#shot("14-t2-checks.png",
+  [PR \#4 : #cmd[iac scan] échoue ; build, scan d'image, DAST et publication ne sont pas lancés],
+)
+
+#shot("15-t2-log.png",
+  [Journal du job : KSV-0017 #emph[High], #cmd[privileged] doit valoir #cmd[false]],
+)
+
+#success-box([
+  Le pipeline échoue en 10 secondes, sans qu'aucune image n'ait été construite. Seuls tournent les jobs qui n'en construisent pas (scan de secrets, SAST, SCA).
+])
