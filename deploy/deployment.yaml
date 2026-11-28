@@ -41,7 +41,7 @@ spec:
               valueFrom:
                 secretKeyRef: { name: notes-secrets, key: secret-key }
           securityContext:
-            privileged: false
+            privileged: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             runAsNonRoot: true
