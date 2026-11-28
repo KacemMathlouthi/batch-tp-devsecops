@@ -1,0 +1,26 @@
+# 1. Nothing in, nothing out, for every pod of the namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: notes-prod
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# 2. The only allowed flow: HTTP to the app on 8000. No egress at all:
+#    the app stores its data locally and calls no external service.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: notes-allow-http
+  namespace: notes-prod
+spec:
+  podSelector:
+    matchLabels:
+      app: notes
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: 8000
+          protocol: TCP

@@ -1,11 +1,13 @@
-# !!! DELIBERATELY INSECURE MANIFEST FOR TP4 (DEVSECOPS SUPPLY CHAIN LAB) !!!
-# ROOT USER, PRIVILEGED MODE, MUTABLE :latest TAG, NO LIMITS, NO NETWORKPOLICY.
-# THIS IS THE STARTING STATE THAT CHECKOV/TRIVY AND KYVERNO MUST REJECT.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: notes
   namespace: notes-prod
+  labels:
+    app: notes
+  annotations:
+    # the app reads its secrets from the environment (TP1); Falco watches /proc/*/environ reads (TP3)
+    checkov.io/skip1: CKV_K8S_35=secrets injected as env vars by design, read access monitored by Falco
 spec:
   replicas: 1
   selector:
@@ -16,9 +18,19 @@ spec:
       labels:
         app: notes
     spec:
+      automountServiceAccountToken: false     # the app never calls the Kubernetes API
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: notes
-          image: ghcr.io/kacemmathlouthi/batch-tp-devsecops:latest
+          # immutable reference: the digest of the image built, scanned and signed by the CI
+          image: ghcr.io/kacemmathlouthi/batch-tp-devsecops@sha256:4172f658a1879dc3175fec7fb4c6c5ec6002a473b72b081603e355bc32e2aec9
+          imagePullPolicy: Always
           ports:
             - containerPort: 8000
           env:
@@ -29,8 +41,28 @@ spec:
               valueFrom:
                 secretKeyRef: { name: notes-secrets, key: secret-key }
           securityContext:
-            runAsUser: 0
-            privileged: true
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data              # the only writable path: the SQLite file
+              mountPath: /app/data
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8000 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8000 }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 64Mi
 ---
 apiVersion: v1
 kind: Service

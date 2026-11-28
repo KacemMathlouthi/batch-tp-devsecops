@@ -2,3 +2,8 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: notes-prod
+  labels:
+    # Kyverno enforces the rules (step 4); Pod Security Admission only warns and audits,
+    # so a rejected pod is rejected by our policies, with our messages.
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
