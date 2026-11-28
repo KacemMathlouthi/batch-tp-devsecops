@@ -10,3 +10,6 @@ app/poetry.lock
 # local secrets never go to Git (TP4)
 .env
 *.env
+
+# Cosign private key never goes to Git (TP4)
+cosign.key

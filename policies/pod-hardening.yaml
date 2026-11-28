@@ -1,0 +1,125 @@
+# The hardening rules of step 2, enforced by the API server for the application namespace.
+# Each rule has its own message, so a refused deployment says exactly what is wrong.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: pod-hardening
+  annotations:
+    policies.kyverno.io/title: Hardened pods only
+    policies.kyverno.io/severity: high
+spec:
+  background: true
+  rules:
+    - name: no-privileged-containers
+      match: &ns
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [notes-prod]
+      validate:
+        failureAction: Enforce
+        message: "privileged containers are forbidden (securityContext.privileged must be false)"
+        pattern:
+          spec:
+            =(initContainers):
+              - =(securityContext):
+                  =(privileged): false
+            containers:
+              - =(securityContext):
+                  =(privileged): false
+
+    - name: run-as-non-root
+      match: *ns
+      validate:
+        failureAction: Enforce
+        message: "containers must not run as root: set runAsNonRoot: true and a non-zero runAsUser"
+        anyPattern:
+          # either the pod sets runAsNonRoot and no container overrides it...
+          - spec:
+              securityContext:
+                runAsNonRoot: true
+                =(runAsUser): ">0"
+              =(initContainers):
+                - =(securityContext):
+                    =(runAsNonRoot): true
+                    =(runAsUser): ">0"
+              containers:
+                - =(securityContext):
+                    =(runAsNonRoot): true
+                    =(runAsUser): ">0"
+          # ...or every container sets it
+          - spec:
+              =(securityContext):
+                =(runAsUser): ">0"
+              =(initContainers):
+                - securityContext:
+                    runAsNonRoot: true
+                    =(runAsUser): ">0"
+              containers:
+                - securityContext:
+                    runAsNonRoot: true
+                    =(runAsUser): ">0"
+
+    - name: no-privilege-escalation
+      match: *ns
+      validate:
+        failureAction: Enforce
+        message: "allowPrivilegeEscalation must be false"
+        pattern:
+          spec:
+            =(initContainers):
+              - securityContext:
+                  allowPrivilegeEscalation: false
+            containers:
+              - securityContext:
+                  allowPrivilegeEscalation: false
+
+    - name: drop-all-capabilities
+      match: *ns
+      validate:
+        failureAction: Enforce
+        message: "containers must drop all Linux capabilities (capabilities.drop: [\"ALL\"])"
+        foreach:
+          - list: request.object.spec.[initContainers, containers][]
+            deny:
+              conditions:
+                all:
+                  - key: ALL
+                    operator: AnyNotIn
+                    value: "{{ element.securityContext.capabilities.drop[] || `[]` }}"
+
+    - name: read-only-root-filesystem
+      match: *ns
+      validate:
+        failureAction: Enforce
+        message: "the root filesystem must be read-only (readOnlyRootFilesystem: true)"
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  readOnlyRootFilesystem: true
+
+    - name: no-latest-tag
+      match: *ns
+      validate:
+        failureAction: Enforce
+        message: "mutable tags are forbidden: reference the image by digest or by an immutable version, never :latest"
+        pattern:
+          spec:
+            =(initContainers):
+              - image: "!*:latest & *:*"
+            containers:
+              - image: "!*:latest & *:*"
+
+    - name: resource-limits
+      match: *ns
+      validate:
+        failureAction: Enforce
+        message: "CPU and memory limits are required"
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  limits:
+                    cpu: "?*"
+                    memory: "?*"

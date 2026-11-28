@@ -1,0 +1,39 @@
+# Every image of the application namespace must be signed by the CI pipeline's Cosign key.
+# An image built and pushed by hand has no such signature: the API server refuses the Pod
+# (and the Deployment, thanks to Kyverno's auto-generated rules for pod controllers).
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-image-signature
+  annotations:
+    policies.kyverno.io/title: Images signed by the CI pipeline
+    policies.kyverno.io/severity: high
+spec:
+  webhookTimeoutSeconds: 30
+  background: false
+  rules:
+    - name: signed-by-ci-key
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [notes-prod]
+      verifyImages:
+        - imageReferences: ["*"]          # every registry, not only ghcr.io
+          failureAction: Enforce
+          required: true                  # an image with no matching signature is refused
+          verifyDigest: true              # the pod must name the image by digest...
+          mutateDigest: true              # ...a tag is resolved and replaced by the verified digest
+          attestors:
+            - count: 1
+              entries:
+                - keys:
+                    publicKeys: |-
+                      -----BEGIN PUBLIC KEY-----
+                      MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEisSHaTrlXkORPIWsjlxlaryWwKjC
+                      ii5scSm4Afr1zmLyc3Og98b4yYbKIjI1+Eu+yRVWdCHPKIWOl5HZNtSGBw==
+                      -----END PUBLIC KEY-----
+                    ctlog:
+                      ignoreSCT: true     # key-based signing: no Fulcio certificate, so no SCT
+                    rekor:
+                      url: https://rekor.sigstore.dev
