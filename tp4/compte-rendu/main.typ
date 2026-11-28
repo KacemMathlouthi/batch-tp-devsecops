@@ -604,3 +604,69 @@ sops decrypt deploy/secret.enc.yaml | kubectl apply -f -
 #success-box([
   Déploiement autorisé, SBOM généré et attaché à l'image, pod actif. Les quatre scénarios de validation donnent le résultat attendu.
 ])
+
+// ═══════════════════════════════════════════
+//  SYNTHÈSE
+// ═══════════════════════════════════════════
+= Synthèse technique
+
+== Vulnérabilités corrigées dans l'IaC
+
+#htable(
+  columns: (auto, 1fr, 1fr),
+  header: ([Faille], [Risque], [Correction]),
+  [Secret en clair dans le dépôt], [toute personne qui lit le dépôt (public) obtient les identifiants], [rotation, chiffrement SOPS/Age, Gitleaks en local et en CI],
+  [Conteneur privilégié], [accès aux périphériques et au noyau de l'hôte : une compromission du conteneur devient une compromission du nœud], [#cmd[privileged: false], #cmd[drop: ["ALL"]], seccomp #cmd[RuntimeDefault]],
+  [Exécution en #cmd[root]], [un attaquant dans le conteneur a tous les droits sur ses fichiers, et plus de leviers pour s'en échapper], [UID 65532, #cmd[runAsNonRoot], #cmd[allowPrivilegeEscalation: false]],
+  [Racine modifiable], [dépôt d'outils ou de binaires modifiés dans le conteneur], [#cmd[readOnlyRootFilesystem], seul #cmd[/app/data] inscriptible],
+  [Tag #cmd[:latest]], [l'image exécutée peut changer sans modification du manifeste ; impossible de savoir ce qui tourne], [digest #cmd[sha256] de l'image signée],
+  [Ni requêtes ni limites], [un pod peut épuiser le CPU ou la mémoire du nœud], [requêtes et limites CPU/mémoire],
+  [Aucune #cmd[NetworkPolicy]], [un pod compromis joint tout le cluster et Internet (exfiltration, mouvement latéral)], [refus par défaut, seul le port 8000 entrant est ouvert],
+  [Jeton de service monté], [accès à l'API Kubernetes depuis le conteneur], [#cmd[automountServiceAccountToken: false]],
+)
+
+== Pourquoi la CI ne peut pas être contournée
+
+#figure(
+  image("diagrams/trust-chain.svg", width: 100%),
+  caption: [Chaîne de confiance : seul le chemin qui traverse la CI aboutit à un pod],
+)
+
+- La signature est calculée sur le #strong[digest] de l'image, c'est-à-dire sur son contenu : modifier un seul octet de l'image change le digest et invalide la signature.
+- La clé privée n'existe que dans les secrets GitHub ; elle n'est utilisée que par le job #cmd[publish], qui ne s'exécute que sur #cmd[main] et seulement si tous les contrôles ont réussi. Être capable de signer revient donc à avoir passé le pipeline.
+- Kyverno vérifie la signature avec la clé publique, à l'admission, pour #emph[toute] image du namespace et quel que soit son registre. Une image construite à la main n'a pas de signature (T3) ; une image signée avec une autre clé est refusée de la même façon.
+- Kyverno remplace le tag par le digest vérifié : on ne peut pas faire vérifier une image puis exécuter une autre image sous le même tag.
+- La seconde politique empêche qu'une image signée soit lancée avec une configuration dangereuse : la signature garantit #emph[ce qui] s'exécute, la politique de durcissement #emph[comment] il s'exécute.
+- La signature est aussi enregistrée dans le journal de transparence public Rekor : une signature faite en dehors du pipeline avec la clé volée laisserait une trace.
+
+#warn-box([
+  La chaîne repose sur deux secrets : la clé privée Cosign et les droits d'administration du cluster. Qui peut modifier ou supprimer les #cmd[ClusterPolicy] (ou exclure un namespace) peut désactiver le contrôle ; ces droits doivent rester limités à très peu de comptes, et les modifications de politiques passer elles-mêmes par Git et la revue de code.
+])
+
+// ═══════════════════════════════════════════
+//  CONCLUSION
+// ═══════════════════════════════════════════
+= Conclusion
+
+== Bilan des tests
+
+#htable(
+  columns: (auto, 1.4fr, 1fr, 1fr),
+  header: ([Test], [Action], [Contrôle], [Résultat]),
+  [T1], [fausse clé AWS, puis clé d'API générique, hook contourné], [hook, push protection, Gitleaks CI], [rejet du commit, du push, échec du pipeline],
+  [T2], [#cmd[privileged: true] dans le manifeste], [Trivy + Checkov en CI], [échec avant toute construction d'image],
+  [T3], [image construite et poussée à la main, puis signée avec une autre clé], [Kyverno #cmd[verifyImages]], [refus de l'API dans les deux cas],
+  [T4], [pipeline complet sur du code conforme], [CI + Cosign + Kyverno], [SBOM généré, image signée, pod actif],
+)
+
+== Limites et pistes
+
+- #strong[Kyverno 1.19 et les #cmd[ClusterPolicy]] : elles ne sont plus exécutées par Kyverno 1.20. La migration vers #cmd[ImageValidatingPolicy] et #cmd[ValidatingPolicy] (CEL) permettrait aussi de lire le nouveau format de signature de Cosign 3.
+- #strong[Clé longue durée] : une clé Cosign volée permet de signer n'importe quoi jusqu'à sa révocation. La signature #emph[keyless] (OIDC de GitHub Actions et certificat Fulcio éphémère) supprime la clé : Kyverno vérifierait alors l'identité du workflow (dépôt, branche) plutôt qu'une clé.
+- #strong[Déploiement] : le cluster Kind est local et injoignable depuis GitHub ; le déploiement est fait à la main avec le digest publié par la CI. Un outil GitOps (Argo CD, Flux) appliquerait le manifeste depuis Git, sans droits d'écriture sur le cluster pour les développeurs.
+- #strong[SBOM] : il est produit et signé, mais pas encore exploité. Kyverno peut exiger sa présence (#cmd[attestations] dans #cmd[verifyImages]), et un outil comme Grype ou Dependency-Track peut le réanalyser quand une nouvelle CVE est publiée, sans reconstruire l'image.
+- #strong[Gestion des secrets] : SOPS chiffre les secrets dans Git, mais la clé Age privée reste sur le poste de celui qui déploie. Vault ou un opérateur (External Secrets, SOPS operator) permettrait de les injecter dans le cluster sans qu'aucun humain ne les déchiffre.
+
+#info-box([Dépôt], [
+  #link("https://github.com/KacemMathlouthi/batch-tp-devsecops")[github.com/KacemMathlouthi/batch-tp-devsecops] : #cmd[.github/workflows/ci.yml], #cmd[deploy/] (manifestes durcis, #cmd[secret.enc.yaml]), #cmd[policies/] (politiques Kyverno, #cmd[cosign.pub]), #cmd[.pre-commit-config.yaml], #cmd[.sops.yaml], #cmd[.gitleaksignore].
+])
