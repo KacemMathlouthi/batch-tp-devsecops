@@ -104,12 +104,14 @@ spec:
       validate:
         failureAction: Enforce
         message: "mutable tags are forbidden: reference the image by digest or by an immutable version, never :latest"
+        # verify-image-signature rewrites "repo:latest" into "repo:latest@sha256:..." before this
+        # rule runs, so both forms are refused; an image with neither tag nor digest is refused too.
         pattern:
           spec:
             =(initContainers):
-              - image: "!*:latest & *:*"
+              - image: "!*:latest & !*:latest@* & *:*"
             containers:
-              - image: "!*:latest & *:*"
+              - image: "!*:latest & !*:latest@* & *:*"
 
     - name: resource-limits
       match: *ns

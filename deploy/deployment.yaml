@@ -29,7 +29,7 @@ spec:
       containers:
         - name: notes
           # immutable reference: the digest of the image built, scanned and signed by the CI
-          image: ghcr.io/kacemmathlouthi/batch-tp-devsecops@sha256:4172f658a1879dc3175fec7fb4c6c5ec6002a473b72b081603e355bc32e2aec9
+          image: ghcr.io/kacemmathlouthi/batch-tp-devsecops@sha256:890a1cb40a9e487f0b647f2092317f6dce82928be7a060d768a534d22b0eb71d
           imagePullPolicy: Always
           ports:
             - containerPort: 8000

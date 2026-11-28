@@ -1,0 +1,64 @@
+# TP4 test: image signed with the CI key, but referenced by the mutable :latest tag.
+# Expected: refused by the no-latest-tag rule of pod-hardening.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notes-test
+  namespace: notes-prod
+  labels:
+    app: notes
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: notes
+  template:
+    metadata:
+      labels:
+        app: notes
+    spec:
+      automountServiceAccountToken: false     # the app never calls the Kubernetes API
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: notes
+          # immutable reference: the digest of the image built, scanned and signed by the CI
+          image: ttl.sh/tp4-notes-885d022d8c8a:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+          env:
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: notes-secrets, key: admin-password }
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef: { name: notes-secrets, key: secret-key }
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data              # the only writable path: the SQLite file
+              mountPath: /app/data
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8000 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8000 }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 64Mi

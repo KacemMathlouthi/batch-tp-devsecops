@@ -1,0 +1,64 @@
+# TP4 test: image SIGNED by the CI, but root + privileged + privilege escalation.
+# Expected: refused by the pod-hardening ClusterPolicy (not by the signature check).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notes-test
+  namespace: notes-prod
+  labels:
+    app: notes
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: notes
+  template:
+    metadata:
+      labels:
+        app: notes
+    spec:
+      automountServiceAccountToken: false     # the app never calls the Kubernetes API
+      securityContext:
+        runAsNonRoot: false
+        runAsUser: 0
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: notes
+          # immutable reference: the digest of the image built, scanned and signed by the CI
+          image: ghcr.io/kacemmathlouthi/batch-tp-devsecops@sha256:890a1cb40a9e487f0b647f2092317f6dce82928be7a060d768a534d22b0eb71d
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+          env:
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: notes-secrets, key: admin-password }
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef: { name: notes-secrets, key: secret-key }
+          securityContext:
+            privileged: true
+            allowPrivilegeEscalation: true
+            readOnlyRootFilesystem: true
+            runAsNonRoot: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data              # the only writable path: the SQLite file
+              mountPath: /app/data
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8000 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8000 }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 64Mi
