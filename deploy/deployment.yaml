@@ -1,0 +1,45 @@
+# !!! DELIBERATELY INSECURE MANIFEST FOR TP4 (DEVSECOPS SUPPLY CHAIN LAB) !!!
+# ROOT USER, PRIVILEGED MODE, MUTABLE :latest TAG, NO LIMITS, NO NETWORKPOLICY.
+# THIS IS THE STARTING STATE THAT CHECKOV/TRIVY AND KYVERNO MUST REJECT.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notes
+  namespace: notes-prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: notes
+  template:
+    metadata:
+      labels:
+        app: notes
+    spec:
+      containers:
+        - name: notes
+          image: ghcr.io/kacemmathlouthi/batch-tp-devsecops:latest
+          ports:
+            - containerPort: 8000
+          env:
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: notes-secrets, key: admin-password }
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef: { name: notes-secrets, key: secret-key }
+          securityContext:
+            runAsUser: 0
+            privileged: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: notes
+  namespace: notes-prod
+spec:
+  selector:
+    app: notes
+  ports:
+    - port: 80
+      targetPort: 8000
