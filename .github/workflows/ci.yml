@@ -69,6 +69,7 @@ jobs:
   sast:
     name: sast (bandit)
     runs-on: ubuntu-latest
+    needs: secret-scan
     steps:
       - uses: actions/checkout@v7
 
@@ -93,6 +94,7 @@ jobs:
   sca:
     name: sca (snyk)
     runs-on: ubuntu-latest
+    needs: secret-scan
     steps:
       - uses: actions/checkout@v7
 
