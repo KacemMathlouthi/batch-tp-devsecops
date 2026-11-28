@@ -370,3 +370,237 @@ image-scan:
 #success-box([
   Le pipeline échoue en 10 secondes, sans qu'aucune image n'ait été construite. Seuls tournent les jobs qui n'en construisent pas (scan de secrets, SAST, SCA).
 ])
+
+// ═══════════════════════════════════════════
+//  ÉTAPE 3, SBOM ET SIGNATURE
+// ═══════════════════════════════════════════
+= Étape 3 : chaîne de confiance, SBOM et signature
+
+== Principe
+
+- Le pipeline vérifie le code et l'image ; il faut maintenant pouvoir prouver, au moment du déploiement, qu'une image #emph[est bien] celle qu'il a vérifiée.
+- Deux pièces :
+  - un #strong[SBOM] (#emph[Software Bill of Materials]) : la liste de tout ce que contient l'image, pour savoir en quelques secondes si elle est touchée par une nouvelle CVE ;
+  - une #strong[signature] : une preuve cryptographique, liée au digest de l'image, que seul le détenteur de la clé privée a pu produire.
+
+== Clés Cosign
+
+- Paire générée une fois avec #cmd[cosign generate-key-pair] (ECDSA P-256), clé privée chiffrée par un mot de passe aléatoire.
+- La clé privée et son mot de passe ne sont que dans les secrets GitHub (#cmd[COSIGN_PRIVATE_KEY], #cmd[COSIGN_PASSWORD]) et hors du dépôt (#cmd[~/.config/cosign], droits #cmd[600]) ; #cmd[\*.key] est dans #cmd[.gitignore].
+- Seule la clé publique est versionnée (#cmd[policies/cosign.pub]) : elle sert à vérifier, jamais à signer.
+
+== Le job de publication
+
+- Il ne tourne que sur #cmd[main], après tous les contrôles (#cmd[needs] sur les 7 autres jobs).
+- Il ne pousse plus #cmd[:latest] : seul le tag du commit, puis tout le reste se fait sur le #strong[digest] renvoyé par le registre.
+
+```yaml
+- name: build and push (immutable tag = commit SHA)
+  run: |
+    docker build -t $IMAGE:${{ github.sha }} app
+    docker push $IMAGE:${{ github.sha }}
+    ref=$(docker inspect --format '{{index .RepoDigests 0}}' $IMAGE:${{ github.sha }})
+- name: sbom (syft, CycloneDX and SPDX)
+  run: syft $ref -o cyclonedx-json=reports/sbom.cdx.json -o spdx-json=reports/sbom.spdx.json -o table
+- name: sign the image and attach the SBOM (cosign)
+  env:
+    COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+    COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+  run: |
+    legacy="--new-bundle-format=false --use-signing-config=false"
+    cosign sign --yes $legacy --key env://COSIGN_PRIVATE_KEY -a commit=$SHA -a run=$RUN_ID $ref
+    cosign attest --yes $legacy --key env://COSIGN_PRIVATE_KEY --type cyclonedx \
+      --predicate reports/sbom.cdx.json $ref
+- name: verify with the public key from the repository
+  run: |
+    cosign verify --new-bundle-format=false --key policies/cosign.pub $ref
+    cosign verify-attestation --new-bundle-format=false --key policies/cosign.pub --type cyclonedx $ref
+```
+
+- Le SBOM est à la fois un artefact du build (CycloneDX et SPDX) et une #strong[attestation] signée attachée à l'image : il voyage avec elle et ne peut pas être modifié sans casser la signature.
+- Les annotations #cmd[commit] et #cmd[run] relient la signature au commit et à l'exécution du pipeline qui l'a produite.
+
+#info-box([Format de signature], [
+  Cosign 3 publie par défaut ses signatures au nouveau format #emph[sigstore bundle] (référent OCI). Les #cmd[ClusterPolicy] de Kyverno ne le lisent pas : une image signée ainsi était refusée avec « no signatures found ». Le pipeline utilise donc le format classique (tags #cmd[.sig] et #cmd[.att] à côté de l'image), d'où les options #cmd[--new-bundle-format=false --use-signing-config=false], que Cosign signale comme dépréciées.
+])
+
+== Exécution
+
+#shot("16-ci-run.png",
+  [Pipeline complet sur #cmd[main] : 8 jobs réussis, dont le nouveau job de publication],
+)
+
+#shot("17-ci-sbom-log.png",
+  [Syft analyse l'image #emph[par son digest] sur le registre (début de l'inventaire)],
+)
+
+#shot("18-ci-sign-log.png",
+  [Vérification dans le pipeline : signature (avec les annotations #cmd[commit] et #cmd[run]) puis attestation CycloneDX],
+)
+
+== Vérification hors du pipeline
+
+- N'importe qui peut vérifier, avec la seule clé publique du dépôt.
+
+#shot("19-cosign-tree.png",
+  [Artefacts attachés à l'image : une attestation (#cmd[.att]) et une signature (#cmd[.sig])],
+)
+
+#shot("20-sbom-attestation.png",
+  [Le SBOM relu depuis l'attestation signée : 48 paquets (Wolfi #cmd[apk] et Python)],
+)
+
+// ═══════════════════════════════════════════
+//  ÉTAPE 4, KYVERNO
+// ═══════════════════════════════════════════
+= Étape 4 : gouvernance au déploiement avec Kyverno
+
+== Cluster et moteur de politiques
+
+- Cluster Kind #cmd[supplychain] (Kubernetes 1.37, un nœud), Kyverno installé par Helm.
+- Kyverno s'enregistre comme #emph[admission webhook] : l'API Kubernetes lui soumet chaque création ou modification d'objet avant de l'enregistrer, et refuse ce qu'il refuse.
+
+#warn-box([
+  Kyverno 1.20 (la dernière version) n'exécute plus les #cmd[ClusterPolicy] et refuse d'en créer : elles sont remplacées par #cmd[ImageValidatingPolicy] et #cmd[ValidatingPolicy] (CEL). Le sujet demandant des #cmd[ClusterPolicy], le cluster utilise Kyverno 1.19.2, dernière version qui les exécute (en les signalant comme dépréciées).
+])
+
+#shot("21-kyverno-policies.png",
+  [Kyverno 1.19.2 et les deux politiques, prêtes],
+)
+
+== Politique 1 : images signées par le pipeline
+
+```yaml
+# policies/verify-image-signature.yaml (extrait)
+kind: ClusterPolicy
+metadata:
+  name: verify-image-signature
+spec:
+  rules:
+    - name: signed-by-ci-key
+      match:
+        any:
+          - resources: { kinds: [Pod], namespaces: [notes-prod] }
+      verifyImages:
+        - imageReferences: ["*"]     # tous les registres, pas seulement ghcr.io
+          failureAction: Enforce
+          required: true
+          verifyDigest: true
+          mutateDigest: true
+          attestors:
+            - entries:
+                - keys:
+                    publicKeys: |-
+                      -----BEGIN PUBLIC KEY-----
+                      MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEisSHaTrlXkORPIWsjlxlaryWwKjC
+                      ii5scSm4Afr1zmLyc3Og98b4yYbKIjI1+Eu+yRVWdCHPKIWOl5HZNtSGBw==
+                      -----END PUBLIC KEY-----
+                    rekor: { url: https://rekor.sigstore.dev }
+```
+
+- #cmd[imageReferences: ["\*"]] : une image d'un autre registre (Docker Hub, registre personnel…) n'échappe pas au contrôle.
+- #cmd[mutateDigest] : un tag est remplacé par le digest vérifié ; ce qui s'exécute est exactement ce qui a été vérifié, même si le tag est déplacé ensuite.
+- Règle écrite pour les #cmd[Pod] ; Kyverno la décline automatiquement (#emph[autogen]) pour les #cmd[Deployment], #cmd[StatefulSet], #cmd[Job]… : un #cmd[kubectl apply] de Deployment est refusé directement, au lieu de créer un Deployment dont les pods échoueraient ensuite.
+
+== Politique 2 : durcissement des pods
+
+- Une règle par exigence de l'étape 2, chacune avec son message :
+
+#htable(
+  columns: (auto, 1fr),
+  header: ([Règle], [Exige]),
+  [#cmd[no-privileged-containers]], [#cmd[privileged] absent ou #cmd[false]],
+  [#cmd[run-as-non-root]], [#cmd[runAsNonRoot: true] et #cmd[runAsUser] > 0 (pod ou conteneurs)],
+  [#cmd[no-privilege-escalation]], [#cmd[allowPrivilegeEscalation: false]],
+  [#cmd[drop-all-capabilities]], [#cmd[ALL] dans #cmd[capabilities.drop]],
+  [#cmd[read-only-root-filesystem]], [#cmd[readOnlyRootFilesystem: true]],
+  [#cmd[no-latest-tag]], [ni #cmd[:latest] ni absence de tag],
+  [#cmd[resource-limits]], [limites CPU et mémoire],
+)
+
+```yaml
+- name: no-latest-tag
+  validate:
+    failureAction: Enforce
+    message: "mutable tags are forbidden: reference the image by digest or by an immutable version, never :latest"
+    pattern:
+      spec:
+        containers:
+          - image: "!*:latest & !*:latest@* & *:*"
+```
+
+#info-box([Une faille trouvée en testant], [
+  #cmd[verify-image-signature] s'exécute en premier et remplace #cmd[repo:latest] par #cmd[repo:latest\@sha256:…]. Avec le motif initial #cmd[!\*:latest], une image signée mais référencée par #cmd[:latest] passait donc la règle. Le motif refuse maintenant les deux formes ; le test est dans #cmd[tp4/tests/bad-latest.yaml].
+])
+
+- Testée avec une image #emph[signée par le pipeline] mais mal configurée, pour que seule cette politique soit en jeu :
+
+#shot("27-hardening-policy.png",
+  [Image signée, mais en #cmd[root], privilégiée, puis sur #cmd[:latest] : refusée par #cmd[pod-hardening], une raison par règle. Pod Security Admission (mode #cmd[warn]) le signale aussi.],
+)
+
+// ═══════════════════════════════════════════
+//  T3
+// ═══════════════════════════════════════════
+= T3 : image construite et poussée à la main
+
+== Scénario
+
+- Un développeur veut livrer un correctif sans attendre le pipeline : il construit l'image sur son poste, la pousse sur un registre et l'applique sur le cluster.
+- Registre utilisé : #cmd[ttl.sh], public, anonyme et à durée de vie limitée (2 h ici) ; aucun identifiant n'est nécessaire, comme pour un registre mal protégé.
+
+#shot("22-t3-build-push.png",
+  [Construction locale et push : rien ne l'en empêche],
+)
+
+== Refus à l'admission
+
+#shot("23-t3-kubectl-apply.png",
+  [#cmd[kubectl apply] refusé par l'API : aucune signature ; aucun Deployment ni pod créé],
+)
+
+== Et s'il signe lui-même ?
+
+- Le développeur génère sa propre paire de clés et signe l'image.
+
+#shot("24-t3-own-key.png",
+  [Signature présente mais invalide : la clé publique ne correspond pas à celle du pipeline],
+)
+
+#success-box([
+  Construire et pousser une image reste possible, mais l'API Kubernetes refuse de l'exécuter : seule une signature faite avec la clé privée du pipeline est acceptée, et cette clé n'existe que dans les secrets de la CI.
+])
+
+// ═══════════════════════════════════════════
+//  T4
+// ═══════════════════════════════════════════
+= T4 : pipeline complet sur du code conforme
+
+== Pipeline
+
+- Le run #cmd[46167001281] (figure 16) a passé les 8 jobs : secrets, IaC, SAST, SCA, tests, scan d'image, DAST, puis publication, SBOM et signature.
+- Le manifeste référence le digest produit et signé par ce run :
+
+```yaml
+image: ghcr.io/kacemmathlouthi/batch-tp-devsecops@sha256:890a1cb40a9e487f0b647f2092317f6dce82928be7a060d768a534d22b0eb71d
+```
+
+== Déploiement
+
+- Le Secret est déchiffré au moment du déploiement, sans jamais être écrit en clair sur le disque :
+
+```bash
+sops decrypt deploy/secret.enc.yaml | kubectl apply -f -
+```
+
+#shot("25-t4-apply.png",
+  [Déploiement accepté par les deux politiques],
+)
+
+#shot("26-t4-running.png",
+  [Pod actif sur le digest signé ; rapports Kyverno : 8 règles réussies, 0 échec ; l'application répond],
+)
+
+#success-box([
+  Déploiement autorisé, SBOM généré et attaché à l'image, pod actif. Les quatre scénarios de validation donnent le résultat attendu.
+])
