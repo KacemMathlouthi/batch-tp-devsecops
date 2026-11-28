@@ -6,3 +6,7 @@ __pycache__/
 reports/tmp/
 app/data/
 app/poetry.lock
+
+# local secrets never go to Git (TP4)
+.env
+*.env

@@ -1,0 +1,16 @@
+# Gitleaks baseline: findings that are known, REVOKED and accepted.
+# Every value below was rotated; the live secrets are in deploy/secret.enc.yaml (SOPS/Age).
+# A fingerprint only matches this exact commit/file/line, so any NEW leak still fails the scan.
+#
+# TP4 starting state (commit e5f80d8): deliberate fake leak, values rotated.
+e5f80d866841cc54b17b9ffdcf082f30485977b2:app/.env:generic-api-key:6
+e5f80d866841cc54b17b9ffdcf082f30485977b2:app/.env:generic-api-key:7
+e5f80d866841cc54b17b9ffdcf082f30485977b2:deploy/secret.yaml:generic-api-key:12
+e5f80d866841cc54b17b9ffdcf082f30485977b2:deploy/secret.yaml:generic-api-key:13
+# TP1 vulnerable v1 (commit 311ffc8): hard-coded SECRET_KEY, removed in TP1, now read from the environment.
+f6769d0c0660cd88a7ef3f9d55c9cafc864c0ef0:tp1/reports/bandit-before.html:generic-api-key:142
+f6769d0c0660cd88a7ef3f9d55c9cafc864c0ef0:tp1/reports/bandit-before.json:generic-api-key:84
+311ffc895cf2d0fbc32dd2b1c6eaba87b5b16dc4:app/main.py:generic-api-key:18
+# Same revoked TP1 key quoted inside the TP1 Bandit report (current files, for "gitleaks dir").
+tp1/reports/bandit-before.html:generic-api-key:142
+tp1/reports/bandit-before.json:generic-api-key:84

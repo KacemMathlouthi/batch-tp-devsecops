@@ -1,0 +1,7 @@
+# SOPS: which files are encrypted, for whom, and which keys inside them.
+# Only the values under data/stringData are encrypted; the rest of the
+# manifest (kind, name, namespace) stays readable and reviewable.
+creation_rules:
+  - path_regex: deploy/.*\.enc\.yaml$
+    encrypted_regex: ^(data|stringData)$
+    age: age1tt443kk64jc4llnjgnu3qt9adgxdajra0zlr7ukkmwf688eacpcs3d7slj
